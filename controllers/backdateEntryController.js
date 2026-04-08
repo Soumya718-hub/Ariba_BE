@@ -100,7 +100,7 @@ const superAdminCreateBackdated = async (req, res) => {
       const expiryDate = calculateExpiryDate(followUpDate);
 
       // If it's a new case (no caseId provided)
-      if (!caseId) {
+      if (caseId === null || caseId == undefined) {
         // Generate new case ID
         finalCaseId = await generateCaseId(clientShortName);
 
@@ -704,8 +704,16 @@ const adminRaiseModifyRequest = async (req, res) => {
 
     if (existingRequest.length > 0) {
       const pendingRequest = existingRequest[0];
-      const requestType = pendingRequest.RequestType === 'Backdated_Modify' ? 'modification' :
-        pendingRequest.RequestType === 'Backdated_Create' ? 'creation' : 'archive';
+      // Extract nested ternary into independent statements
+    let requestType;
+    if (pendingRequest.RequestType === 'Backdated_Modify') {
+        requestType = 'modification';
+    } else if (pendingRequest.RequestType === 'Backdated_Create') {
+        requestType = 'creation';
+    } else {
+        requestType = 'archive';
+    }
+
 
       errorLog(endpoint, `Case ${caseId} already has a pending ${requestType} request (ID: ${pendingRequest.RequestID})`);
 
@@ -1012,9 +1020,7 @@ const getAllRequests = async (req, res) => {
       }
       else if (row.RequestType === 'Backdated_Archive' || row.RequestType === 'BACKDATED_ARCHIVE') {
         selectedDate = requestData.selectedDate || null;
-        intendedUser = null;
-        remarksBuyer = null;
-        remarksInternal = null;
+      
       }
 
       return {
@@ -1056,244 +1062,283 @@ const getAllRequests = async (req, res) => {
   }
 };
 //superadmin approve or reject 
+// Helper function to format date for MySQL DATE column for processAdminRequest controller  
+const formatDateForMySQL = (dateValue) => {
+  if (!dateValue) return null;
+  if (typeof dateValue === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateValue)) {
+    return dateValue;
+  }
+  const date = new Date(dateValue);
+  if (Number.isNaN()(date.getTime())) return null;
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+// Helper function to get intended user ID for processAdminRequest controller  
+const getIntendedUserId = (requestData) => {
+  return requestData.intendedUser?.emp_id || requestData.intendedUser;
+};
+
+// Helper function to process CREATE request approval
+const processCreateApproval = async (connection, request, requestData, loggedInUser, endpoint, requestId) => {
+  if (!requestData.caseData) {
+    errorLog(endpoint, `Missing case data in create request ${requestId}`);
+    throw new Error("Missing case data in request");
+  }
+
+  const createdDate = formatDateForMySQL(requestData.selectedDate);
+  const followUpDate = formatDateForMySQL(requestData.caseData.followUpDate);
+  const intendedUserId = getIntendedUserId(requestData);
+
+  // Create new case
+  await connection.query(
+    `INSERT INTO cases (
+      CaseID, ClientID, CreatedBy, CurrentStatus, CurrentOwner, 
+      LastUpdatedBy, LastFollowUpDate, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      request.CaseID,
+      requestData.caseData.clientId,
+      intendedUserId,
+      requestData.caseData.status,
+      requestData.caseData.forwardedTo || intendedUserId,
+      loggedInUser,
+      followUpDate,
+      createdDate || new Date()
+    ]
+  );
+
+  // Create call log
+  const expiryDate = calculateExpiryDate(requestData.caseData.followUpDate);
+  const formattedExpiryDate = expiryDate ? formatDateForMySQL(expiryDate) : null;
+
+  await connection.query(
+    `INSERT INTO calllogs (
+      CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
+      CallType, CallMode, Priority, Status, FollowUpDate,
+      ExpiryDate, RemarksBuyerSupplier, RemarksInternal, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      request.CaseID,
+      requestData.caseData.forwardedTo,
+      intendedUserId,
+      requestData.caseData.name,
+      requestData.caseData.callType,
+      requestData.caseData.callMode,
+      requestData.caseData.priority,
+      requestData.caseData.status,
+      followUpDate,
+      formattedExpiryDate,
+      requestData.caseData.remarksBuyer,
+      requestData.caseData.remarksInternal,
+      createdDate || new Date()
+    ]
+  );
+
+  infoLog(endpoint, `Create request ${requestId} approved - Case ${request.CaseID} created`);
+};
+
+// Helper function to process MODIFY request approval for processAdminRequest controller  
+const processModifyApproval = async (connection, request, requestData, loggedInUser, endpoint, requestId) => {
+  if (!requestData.modifications) {
+    errorLog(endpoint, `Missing modifications data in modify request ${requestId}`);
+    throw new Error("Missing modifications data in request");
+  }
+
+  const followUpDate = formatDateForMySQL(requestData.modifications.followUpDate);
+  const selectedDate = formatDateForMySQL(requestData.selectedDate);
+  const intendedUserId = getIntendedUserId(requestData);
+
+  // Update cases table
+  await connection.query(
+    `UPDATE cases 
+     SET CurrentStatus = ?, 
+         CurrentOwner = ?, 
+         LastUpdatedBy = ?,
+         LastFollowUpDate = ?,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE CaseID = ?`,
+    [
+      requestData.modifications.status,
+      requestData.modifications.forwardedTo || intendedUserId,
+      loggedInUser,
+      followUpDate,
+      request.CaseID
+    ]
+  );
+
+  // Add new call log with modification
+  const expiryDate = calculateExpiryDate(requestData.modifications.followUpDate);
+  const formattedExpiryDate = expiryDate ? formatDateForMySQL(expiryDate) : null;
+
+  await connection.query(
+    `INSERT INTO calllogs (
+      CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
+      CallType, CallMode, Priority, Status, FollowUpDate,
+      ExpiryDate, RemarksBuyerSupplier, RemarksInternal, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      request.CaseID,
+      requestData.modifications.forwardedTo,
+      intendedUserId,
+      requestData.modifications.name,
+      requestData.modifications.callType,
+      requestData.modifications.callMode,
+      requestData.modifications.priority,
+      requestData.modifications.status,
+      followUpDate,
+      formattedExpiryDate,
+      requestData.modifications.remarksBuyer,
+      requestData.modifications.remarksInternal,
+      selectedDate || new Date()
+    ]
+  );
+
+  infoLog(endpoint, `Modify request ${requestId} approved - Case ${request.CaseID} updated`);
+};
+
+// Helper function to process ARCHIVE request approval for processAdminRequest controller  
+const processArchiveApproval = async (connection, request, requestData, loggedInUser, endpoint, requestId) => {
+  const selectedDate = formatDateForMySQL(requestData.selectedDate);
+
+  // Archive the case
+  await connection.query(
+    `UPDATE calllogs SET IsArchived = 1 WHERE CaseID = ?`,
+    [request.CaseID]
+  );
+
+  await connection.query(
+    `UPDATE cases SET CurrentStatus = 'Archived', LastUpdatedBy = ? WHERE CaseID = ?`,
+    [loggedInUser, request.CaseID]
+  );
+
+  // Get current case details for archive log
+  const [currentCase] = await connection.query(
+    `SELECT * FROM calllogs WHERE CaseID = ? ORDER BY created_at DESC LIMIT 1`,
+    [request.CaseID]
+  );
+
+  if (currentCase.length > 0) {
+    await connection.query(
+      `INSERT INTO calllogs (
+        CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
+        CallType, CallMode, Priority, Status, FollowUpDate,
+        ExpiryDate, RemarksBuyerSupplier, RemarksInternal, ArchiveRemarks, IsArchived, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        request.CaseID,
+        currentCase[0].ForwardedToUserID,
+        loggedInUser,
+        currentCase[0].BuyerSupplierName,
+        currentCase[0].CallType,
+        currentCase[0].CallMode,
+        currentCase[0].Priority,
+        'Archived',
+        currentCase[0].FollowUpDate,
+        currentCase[0].ExpiryDate,
+        currentCase[0].RemarksBuyerSupplier,
+        currentCase[0].RemarksInternal,
+        request.RequestRemark,
+        1,
+        selectedDate || new Date()
+      ]
+    );
+  }
+
+  infoLog(endpoint, `Archive request ${requestId} approved - Case ${request.CaseID} archived`);
+};
+
+// Helper function to validate request for processAdminRequest controller  
+const validateRequest = (requestId, action, remarks, endpoint) => {
+  if (!requestId || !action || !['APPROVED', 'REJECTED'].includes(action)) {
+    errorLog(endpoint, `Invalid request processing attempt - RequestID: ${requestId}, Action: ${action}`);
+    return { valid: false, status: 400, message: "Valid request ID and action (APPROVED/REJECTED) required" };
+  }
+
+  if (action === 'REJECTED' && !remarks) {
+    errorLog(endpoint, `Rejection remarks missing for request ${requestId}`);
+    return { valid: false, status: 400, message: "Remarks are required for rejection" };
+  }
+
+  return { valid: true };
+};
+
+// Helper function to get and validate pending request for processAdminRequest controller  
+const getPendingRequest = async (requestId, endpoint) => {
+  const [requestRows] = await pool.query(
+    `SELECT * FROM backdatedrequests WHERE RequestID = ? AND Status = 'PENDING'`,
+    [requestId]
+  );
+
+  if (requestRows.length === 0) {
+    errorLog(endpoint, `Pending request not found for processing: ${requestId}`);
+    return { found: false, status: 404, message: "Pending request not found" };
+  }
+
+  return { found: true, request: requestRows[0] };
+};
+
+// Helper function to update request status for processAdminRequest controller  
+const updateRequestStatus = async (connection, requestId, action, loggedInUser, remarks) => {
+  await connection.query(
+    `UPDATE backdatedrequests 
+     SET Status = ?, ResolvedBy = ?, RejectRemark = ?, ResolvedDate = CURRENT_TIMESTAMP
+     WHERE RequestID = ?`,
+    [action, loggedInUser, remarks || null, requestId]
+  );
+};
+
+// Main refactored function
 const processAdminRequest = async (req, res) => {
   const endpoint = req.originalUrl;
 
   try {
     const { requestId } = req.params;
-    const { action, remarks } = req.body; // action: 'APPROVED' or 'REJECTED'
+    const { action, remarks } = req.body;
 
-    if (!requestId || !action || !['APPROVED', 'REJECTED'].includes(action)) {
-      errorLog(endpoint, `Invalid request processing attempt - RequestID: ${requestId}, Action: ${action}`);
-
-      return res.status(400).json({
+    // Validate request
+    const validation = validateRequest(requestId, action, remarks, endpoint);
+    if (!validation.valid) {
+      return res.status(validation.status).json({
         success: false,
-        message: "Valid request ID and action (APPROVED/REJECTED) required"
+        message: validation.message
       });
     }
 
-    if (action === 'REJECTED' && !remarks) {
-      errorLog(endpoint, `Rejection remarks missing for request ${requestId}`);
+    const loggedInUser = req.user.emp_id;
 
-      return res.status(400).json({
+    // Get pending request
+    const pendingRequestResult = await getPendingRequest(requestId, endpoint);
+    if (!pendingRequestResult.found) {
+      return res.status(pendingRequestResult.status).json({
         success: false,
-        message: "Remarks are required for rejection"
+        message: pendingRequestResult.message
       });
     }
 
-    const loggedInUser = req.user.emp_id; // Super Admin
-
-    // Get request details
-    const [requestRows] = await pool.query(
-      `SELECT * FROM backdatedrequests WHERE RequestID = ? AND Status = 'PENDING'`,
-      [requestId]
-    );
-
-    if (requestRows.length === 0) {
-      errorLog(endpoint, `Pending request not found for processing: ${requestId}`);
-
-      return res.status(404).json({
-        success: false,
-        message: "Pending request not found"
-      });
-    }
-
-    const request = requestRows[0];
-
-    // RequestData is already an object, no need to parse
+    const request = pendingRequestResult.request;
     const requestData = request.RequestData || {};
 
-    // Helper function to format date for MySQL DATE column
-    const formatDateForMySQL = (dateValue) => {
-      if (!dateValue) return null;
-      // If it's already in YYYY-MM-DD format, return as is
-      if (typeof dateValue === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateValue)) {
-        return dateValue;
-      }
-      // Convert to Date object and format as YYYY-MM-DD
-      const date = new Date(dateValue);
-      if (isNaN(date.getTime())) return null;
-      const year = date.getFullYear();
-      const month = String(date.getMonth() + 1).padStart(2, '0');
-      const day = String(date.getDate()).padStart(2, '0');
-      return `${year}-${month}-${day}`;
-    };
-
-    // Start transaction only for APPROVED
+    // Start transaction
     const connection = await pool.getConnection();
     await connection.beginTransaction();
 
     try {
+      // Process APPROVED action
       if (action === 'APPROVED') {
         infoLog(endpoint, `Processing APPROVAL for request ${requestId} of type ${request.RequestType}`);
 
-        if (request.RequestType === 'Backdated_Create') {
-          // Validate required data
-          if (!requestData.caseData) {
-            errorLog(endpoint, `Missing case data in create request ${requestId}`);
-            throw new Error("Missing case data in request");
-          }
+        const requestTypeHandlers = {
+          'Backdated_Create': () => processCreateApproval(connection, request, requestData, loggedInUser, endpoint, requestId),
+          'Backdated_Modify': () => processModifyApproval(connection, request, requestData, loggedInUser, endpoint, requestId),
+          'Backdated_Archive': () => processArchiveApproval(connection, request, requestData, loggedInUser, endpoint, requestId)
+        };
 
-          // Format dates
-          const createdDate = formatDateForMySQL(requestData.selectedDate);
-          const followUpDate = formatDateForMySQL(requestData.caseData.followUpDate);
-
-          // Create new case
-          await connection.query(
-            `INSERT INTO cases (
-              CaseID, ClientID, CreatedBy, CurrentStatus, CurrentOwner, 
-              LastUpdatedBy, LastFollowUpDate, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              request.CaseID,
-              requestData.caseData.clientId,
-              requestData.intendedUser?.emp_id || requestData.intendedUser,
-              requestData.caseData.status,
-              requestData.caseData.forwardedTo || requestData.intendedUser?.emp_id || requestData.intendedUser,
-              loggedInUser, // Approved by Super Admin
-              followUpDate, // Now properly formatted as YYYY-MM-DD
-              createdDate || new Date() // Backdated timestamp or current
-            ]
-          );
-
-          // Format expiry date for call logs
-          const expiryDate = calculateExpiryDate(requestData.caseData.followUpDate);
-          const formattedExpiryDate = expiryDate ? formatDateForMySQL(expiryDate) : null;
-
-          // Create call log
-          await connection.query(
-            `INSERT INTO calllogs (
-              CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
-              CallType, CallMode, Priority, Status, FollowUpDate,
-              ExpiryDate, RemarksBuyerSupplier, RemarksInternal, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              request.CaseID,
-              requestData.caseData.forwardedTo,
-              requestData.intendedUser?.emp_id || requestData.intendedUser,
-              requestData.caseData.name,
-              requestData.caseData.callType,
-              requestData.caseData.callMode,
-              requestData.caseData.priority,
-              requestData.caseData.status,
-              followUpDate, // Formatted as YYYY-MM-DD
-              formattedExpiryDate, // Formatted as YYYY-MM-DD
-              requestData.caseData.remarksBuyer,
-              requestData.caseData.remarksInternal,
-              createdDate || new Date() // Backdated timestamp
-            ]
-          );
-
-          infoLog(endpoint, `Create request ${requestId} approved - Case ${request.CaseID} created`);
-        }
-        else if (request.RequestType === 'Backdated_Modify') {
-          // Validate modifications object
-          if (!requestData.modifications) {
-            errorLog(endpoint, `Missing modifications data in modify request ${requestId}`);
-            throw new Error("Missing modifications data in request");
-          }
-
-          // Format dates
-          const followUpDate = formatDateForMySQL(requestData.modifications.followUpDate);
-          const selectedDate = formatDateForMySQL(requestData.selectedDate);
-
-          // Update cases table
-          await connection.query(
-            `UPDATE cases 
-             SET CurrentStatus = ?, 
-                 CurrentOwner = ?, 
-                 LastUpdatedBy = ?,
-                 LastFollowUpDate = ?,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE CaseID = ?`,
-            [
-              requestData.modifications.status,
-              requestData.modifications.forwardedTo || requestData.intendedUser?.emp_id || requestData.intendedUser,
-              loggedInUser,
-              followUpDate, // Now properly formatted as YYYY-MM-DD
-              request.CaseID
-            ]
-          );
-
-          // Calculate expiry date
-          const expiryDate = calculateExpiryDate(requestData.modifications.followUpDate);
-          const formattedExpiryDate = expiryDate ? formatDateForMySQL(expiryDate) : null;
-
-          // Add new call log with modification
-          await connection.query(
-            `INSERT INTO calllogs (
-              CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
-              CallType, CallMode, Priority, Status, FollowUpDate,
-              ExpiryDate, RemarksBuyerSupplier, RemarksInternal, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              request.CaseID,
-              requestData.modifications.forwardedTo,
-              requestData.intendedUser?.emp_id || requestData.intendedUser, // Original intended user as modifier
-              requestData.modifications.name,
-              requestData.modifications.callType,
-              requestData.modifications.callMode,
-              requestData.modifications.priority,
-              requestData.modifications.status,
-              followUpDate, // Formatted as YYYY-MM-DD
-              formattedExpiryDate, // Formatted as YYYY-MM-DD
-              requestData.modifications.remarksBuyer,
-              requestData.modifications.remarksInternal,
-              selectedDate || new Date() // Use selected date if available
-            ]
-          );
-
-          infoLog(endpoint, `Modify request ${requestId} approved - Case ${request.CaseID} updated`);
-        }
-        else if (request.RequestType === 'Backdated_Archive') {
-          // Format selected date
-          const selectedDate = formatDateForMySQL(requestData.selectedDate);
-
-          // Archive the case
-          await connection.query(
-            `UPDATE calllogs SET IsArchived = 1 WHERE CaseID = ?`,
-            [request.CaseID]
-          );
-
-          await connection.query(
-            `UPDATE cases SET CurrentStatus = 'Archived', LastUpdatedBy = ? WHERE CaseID = ?`,
-            [loggedInUser, request.CaseID]
-          );
-
-          // Get current case details for archive log
-          const [currentCase] = await connection.query(
-            `SELECT * FROM calllogs WHERE CaseID = ? ORDER BY created_at DESC LIMIT 1`,
-            [request.CaseID]
-          );
-
-          if (currentCase.length > 0) {
-            await connection.query(
-              `INSERT INTO calllogs (
-                CaseID, ForwardedToUserID, ModifiedBy, BuyerSupplierName,
-                CallType, CallMode, Priority, Status, FollowUpDate,
-                ExpiryDate, RemarksBuyerSupplier, RemarksInternal, ArchiveRemarks, IsArchived, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                request.CaseID,
-                currentCase[0].ForwardedToUserID,
-                loggedInUser,
-                currentCase[0].BuyerSupplierName,
-                currentCase[0].CallType,
-                currentCase[0].CallMode,
-                currentCase[0].Priority,
-                'Archived',
-                currentCase[0].FollowUpDate,
-                currentCase[0].ExpiryDate,
-                currentCase[0].RemarksBuyerSupplier,
-                currentCase[0].RemarksInternal,
-                request.RequestRemark,
-                1,
-                selectedDate || new Date()
-              ]
-            );
-          }
-
-          infoLog(endpoint, `Archive request ${requestId} approved - Case ${request.CaseID} archived`);
+        const handler = requestTypeHandlers[request.RequestType];
+        if (handler) {
+          await handler();
         }
       } else {
         // REJECTED action
@@ -1301,17 +1346,11 @@ const processAdminRequest = async (req, res) => {
       }
 
       // Update request status
-      await connection.query(
-        `UPDATE backdatedrequests 
-         SET Status = ?, ResolvedBy = ?, RejectRemark = ?, ResolvedDate = CURRENT_TIMESTAMP
-         WHERE RequestID = ?`,
-        [action, loggedInUser, remarks || null, requestId]
-      );
+      await updateRequestStatus(connection, requestId, action, loggedInUser, remarks);
 
       await connection.commit();
       connection.release();
 
-      // Success Log
       infoLog(endpoint, `Request ${requestId} ${action.toLowerCase()} successfully by super admin`);
 
       res.status(200).json({
@@ -1618,49 +1657,237 @@ const getArchivedcasehistory = async (req, res) => {
   }
 };
 
+// Helper function to fetch request details from database for getBackdatedRequestDetails
+const fetchRequestDetails = async (requestId) => {
+  const [rows] = await pool.query(
+    `SELECT 
+      br.RequestID,
+      br.AdminUserID,
+      a.emp_name as AdminName,
+      br.RequestType,
+      br.CaseID,
+      br.RequestData,
+      br.Status,
+      br.RequestDate,
+      br.RequestRemark,
+      br.RejectRemark,
+      br.ResolvedBy,
+      r.emp_name as ResolverName,
+      br.ResolvedDate,
+      DATE_FORMAT(br.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
+      DATE_FORMAT(br.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
+    FROM backdatedrequests br
+    LEFT JOIN master.emp a ON br.AdminUserID = a.emp_id
+    LEFT JOIN master.emp r ON br.ResolvedBy = r.emp_id
+    WHERE br.RequestID = ?`,
+    [requestId]
+  );
+  return rows;
+};
+
+// Helper function to parse request data for getBackdatedRequestDetails
+const parseRequestData = (requestData, requestId, endpoint) => {
+  if (!requestData) return {};
+  try {
+    return JSON.parse(requestData);
+  } catch (e) {
+    errorLog(endpoint, `Error parsing RequestData JSON for request ${requestId}: ${e.message}`);
+    return { raw_data: requestData };
+  }
+};
+
+// Helper function to build base response for getBackdatedRequestDetails
+const buildBaseResponse = (request) => {
+  return {
+    requestId: request.RequestID,
+    adminDetails: {
+      emp_id: request.AdminUserID,
+      name: request.AdminName
+    },
+    requestType: request.RequestType,
+    caseId: request.CaseID,
+    status: request.Status,
+    requestDate: request.RequestDate,
+    RequestRemark: request.RequestRemark,
+    resolverDetails: request.ResolvedBy ? {
+      emp_id: request.ResolvedBy,
+      name: request.ResolverName
+    } : null,
+    resolvedDate: request.ResolvedDate,
+    createdAt: request.created_at,
+    updatedAt: request.updated_at
+  };
+};
+
+// Helper function to fetch client details for CREATE request for getBackdatedRequestDetails
+const fetchClientDetailsForCreate = async (requestData, requestId, endpoint) => {
+  if (!requestData.caseData?.clientId) return null;
+  
+  try {
+    const [clientRows] = await pool.query(
+      `SELECT ClientID, ClientName, Client_shortForm FROM clients WHERE ClientID = ?`,
+      [requestData.caseData.clientId]
+    );
+    return clientRows.length > 0 ? clientRows[0] : null;
+  } catch (dbError) {
+    errorLog(endpoint, `Could not fetch client details for request ${requestId}: ${dbError.message}`);
+    return null;
+  }
+};
+
+// Helper function to fetch client and case details for MODIFY request for getBackdatedRequestDetails
+const fetchModifyRequestDetails = async (caseId, requestId, endpoint) => {
+  try {
+    // Fetch client details
+    const [caseClientRows] = await pool.query(
+      `SELECT c.ClientID, cli.ClientName, cli.Client_shortForm
+       FROM cases c
+       JOIN clients cli ON c.ClientID = cli.ClientID
+       WHERE c.CaseID = ?`,
+      [caseId]
+    );
+
+    // Fetch current case details
+    const [caseRows] = await pool.query(
+      `SELECT 
+        c.CaseID,
+        c.ClientID,
+        cli.ClientName,
+        c.CurrentStatus,
+        c.CurrentOwner,
+        co.emp_name as CurrentOwnerName,
+        cl.BuyerSupplierName,
+        cl.CallType,
+        cl.PO_subtype,
+        cl.CallMode,
+        cl.Priority,
+        cl.Status,
+        cl.FollowUpDate,
+        cl.ExpiryDate,
+        cl.RemarksBuyerSupplier,
+        cl.RemarksInternal
+      FROM cases c
+      JOIN clients cli ON c.ClientID = cli.ClientID
+      LEFT JOIN master.emp co ON c.CurrentOwner = co.emp_id
+      LEFT JOIN calllogs cl ON c.CaseID = cl.CaseID
+      WHERE c.CaseID = ?
+      ORDER BY cl.created_at DESC
+      LIMIT 1`,
+      [caseId]
+    );
+
+    return {
+      clientDetails: caseClientRows.length > 0 ? caseClientRows[0] : null,
+      currentCaseDetails: caseRows.length > 0 ? caseRows[0] : null
+    };
+  } catch (dbError) {
+    errorLog(endpoint, `Could not fetch case details for modify request ${requestId}: ${dbError.message}`);
+    return { clientDetails: null, currentCaseDetails: null };
+  }
+};
+
+// Helper function to fetch case details for ARCHIVE request for getBackdatedRequestDetails
+const fetchArchiveRequestDetails = async (caseId, requestId, endpoint) => {
+  try {
+    const [caseRows] = await pool.query(
+      `SELECT 
+        c.CaseID,
+        c.ClientID,
+        cli.ClientName,
+        c.CurrentStatus,
+        c.CurrentOwner,
+        co.emp_name as CurrentOwnerName,
+        cl.BuyerSupplierName,
+        cl.CallType,
+        cl.PO_subtype,
+        cl.CallMode,
+        cl.Priority,
+        cl.Status,
+        cl.FollowUpDate,
+        cl.ExpiryDate,
+        cl.RemarksBuyerSupplier,
+        cl.RemarksInternal
+      FROM cases c
+      JOIN clients cli ON c.ClientID = cli.ClientID
+      LEFT JOIN master.emp co ON c.CurrentOwner = co.emp_id
+      LEFT JOIN calllogs cl ON c.CaseID = cl.CaseID
+      WHERE c.CaseID = ?
+      ORDER BY cl.created_at DESC
+      LIMIT 1`,
+      [caseId]
+    );
+    return caseRows.length > 0 ? caseRows[0] : null;
+  } catch (dbError) {
+    errorLog(endpoint, `Could not fetch case details for archive request ${requestId}: ${dbError.message}`);
+    return null;
+  }
+};
+
+// Helper function to get intended user ID for getBackdatedRequestDetails
+const getIntendedUserIdFromRequest = (requestData) => {
+  if (requestData.intendedUser?.emp_id) {
+    return requestData.intendedUser.emp_id;
+  }
+  if (typeof requestData.intendedUser === 'string') {
+    return requestData.intendedUser;
+  }
+  return null;
+};
+
+// Helper function to fetch intended user details for getBackdatedRequestDetails
+const fetchIntendedUserDetails = async (intendedUserId, requestId, endpoint) => {
+  if (!intendedUserId) return null;
+  
+  try {
+    const [userRows] = await pool.query(
+      `SELECT emp_id, emp_name, emp_email FROM master.emp WHERE emp_id = ?`,
+      [intendedUserId]
+    );
+    return userRows.length > 0 ? userRows[0] : null;
+  } catch (dbError) {
+    errorLog(endpoint, `Could not fetch user details for request ${requestId}: ${dbError.message}`);
+    return null;
+  }
+};
+
+// Helper function to enrich response based on request type for getBackdatedRequestDetails
+const enrichResponseByType = async (formattedResponse, request, requestData, requestId, endpoint) => {
+  const requestType = request.RequestType;
+  const isModifyRequest = requestType === 'Backdated_Modify' || requestType === 'BACKDATED_MODIFY';
+  const isArchiveRequest = requestType === 'Backdated_Archive' || requestType === 'BACKDATED_ARCHIVE';
+
+  if (isModifyRequest) {
+    const { clientDetails, currentCaseDetails } = await fetchModifyRequestDetails(request.CaseID, requestId, endpoint);
+    if (clientDetails) formattedResponse.clientDetails = clientDetails;
+    if (currentCaseDetails) formattedResponse.currentCaseDetails = currentCaseDetails;
+  } 
+  else if (isArchiveRequest) {
+    const caseDetails = await fetchArchiveRequestDetails(request.CaseID, requestId, endpoint);
+    if (caseDetails) formattedResponse.caseDetails = caseDetails;
+  }
+};
+
+// Main refactored function
 const getBackdatedRequestDetails = async (req, res) => {
   const endpoint = req.originalUrl;
 
   try {
     const { requestId } = req.params;
 
+    // Validate request ID
     if (!requestId) {
       errorLog(endpoint, "Request ID missing for backdated request details");
-
       return res.status(400).json({
         success: false,
         message: "Request ID is required"
       });
     }
 
-    // Get request details with admin and resolver info
-    const [rows] = await pool.query(
-      `SELECT 
-        br.RequestID,
-        br.AdminUserID,
-        a.emp_name as AdminName,
-        br.RequestType,
-        br.CaseID,
-        br.RequestData,
-        br.Status,
-        br.RequestDate,
-        br.RequestRemark,
-        br.RejectRemark,
-        br.ResolvedBy,
-        r.emp_name as ResolverName,
-        br.ResolvedDate,
-        DATE_FORMAT(br.created_at, '%Y-%m-%d %H:%i:%s') as created_at,
-        DATE_FORMAT(br.updated_at, '%Y-%m-%d %H:%i:%s') as updated_at
-      FROM backdatedrequests br
-      LEFT JOIN master.emp a ON br.AdminUserID = a.emp_id
-      LEFT JOIN master.emp r ON br.ResolvedBy = r.emp_id
-      WHERE br.RequestID = ?`,
-      [requestId]
-    );
-
+    // Fetch request details
+    const rows = await fetchRequestDetails(requestId);
+    
     if (rows.length === 0) {
       errorLog(endpoint, `Backdated request not found with ID: ${requestId}`);
-
       return res.status(404).json({
         success: false,
         message: "Backdated request not found"
@@ -1668,168 +1895,33 @@ const getBackdatedRequestDetails = async (req, res) => {
     }
 
     const request = rows[0];
-
-    // Parse the JSON request data
-    let requestData = {};
-    if (request.RequestData) {
-      try {
-        requestData = JSON.parse(request.RequestData);
-      } catch (e) {
-        errorLog(endpoint, `Error parsing RequestData JSON for request ${requestId}: ${e.message}`);
-        requestData = { raw_data: request.RequestData };
-      }
-    }
-
-    // Format the response based on request type
+    
+    // Parse request data
+    const requestData = parseRequestData(request.RequestData, requestId, endpoint);
+    
+    // Build base response
     const formattedResponse = {
-      requestId: request.RequestID,
-      adminDetails: {
-        emp_id: request.AdminUserID,
-        name: request.AdminName
-      },
-      requestType: request.RequestType,
-      caseId: request.CaseID,
-      status: request.Status,
-      requestDate: request.RequestDate,
-      RequestRemark: request.RequestRemark,
-      resolverDetails: request.ResolvedBy ? {
-        emp_id: request.ResolvedBy,
-        name: request.ResolverName
-      } : null,
-      resolvedDate: request.ResolvedDate,
-      createdAt: request.created_at,
-      updatedAt: request.updated_at,
+      ...buildBaseResponse(request),
       requestDetails: requestData
     };
 
-    // Get client details if available (for CREATE requests)
-    if (requestData.caseData?.clientId) {
-      try {
-        const [clientRows] = await pool.query(
-          `SELECT ClientID, ClientName, Client_shortForm FROM clients WHERE ClientID = ?`,
-          [requestData.caseData.clientId]
-        );
-        if (clientRows.length > 0) {
-          formattedResponse.clientDetails = clientRows[0];
-        }
-      } catch (dbError) {
-        errorLog(endpoint, `Could not fetch client details for request ${requestId}: ${dbError.message}`);
-      }
+    // Fetch and add client details for CREATE requests
+    const clientDetails = await fetchClientDetailsForCreate(requestData, requestId, endpoint);
+    if (clientDetails) {
+      formattedResponse.clientDetails = clientDetails;
     }
 
-    // For MODIFY requests, get client details from the case
-    if (request.RequestType === 'Backdated_Modify' || request.RequestType === 'BACKDATED_MODIFY') {
-      try {
-        const [caseClientRows] = await pool.query(
-          `SELECT c.ClientID, cli.ClientName, cli.Client_shortForm
-           FROM cases c
-           JOIN clients cli ON c.ClientID = cli.ClientID
-           WHERE c.CaseID = ?`,
-          [request.CaseID]
-        );
+    // Enrich response based on request type (MODIFY or ARCHIVE)
+    await enrichResponseByType(formattedResponse, request, requestData, requestId, endpoint);
 
-        if (caseClientRows.length > 0) {
-          formattedResponse.clientDetails = caseClientRows[0];
-        }
-
-        // Also get current case details
-        const [caseRows] = await pool.query(
-          `SELECT 
-            c.CaseID,
-            c.ClientID,
-            cli.ClientName,
-            c.CurrentStatus,
-            c.CurrentOwner,
-            co.emp_name as CurrentOwnerName,
-            cl.BuyerSupplierName,
-            cl.CallType,
-            cl.PO_subtype,
-            cl.CallMode,
-            cl.Priority,
-            cl.Status,
-            cl.FollowUpDate,
-            cl.ExpiryDate,
-            cl.RemarksBuyerSupplier,
-            cl.RemarksInternal
-          FROM cases c
-          JOIN clients cli ON c.ClientID = cli.ClientID
-          LEFT JOIN master.emp co ON c.CurrentOwner = co.emp_id
-          LEFT JOIN calllogs cl ON c.CaseID = cl.CaseID
-          WHERE c.CaseID = ?
-          ORDER BY cl.created_at DESC
-          LIMIT 1`,
-          [request.CaseID]
-        );
-
-        if (caseRows.length > 0) {
-          formattedResponse.currentCaseDetails = caseRows[0];
-        }
-      } catch (dbError) {
-        errorLog(endpoint, `Could not fetch case details for modify request ${requestId}: ${dbError.message}`);
-      }
+    // Fetch and add intended user details
+    const intendedUserId = getIntendedUserIdFromRequest(requestData);
+    const intendedUserDetails = await fetchIntendedUserDetails(intendedUserId, requestId, endpoint);
+    if (intendedUserDetails) {
+      formattedResponse.intendedUserDetails = intendedUserDetails;
     }
 
-    // For ARCHIVE requests, get case details
-    if (request.RequestType === 'Backdated_Archive' || request.RequestType === 'BACKDATED_ARCHIVE') {
-      try {
-        const [caseRows] = await pool.query(
-          `SELECT 
-            c.CaseID,
-            c.ClientID,
-            cli.ClientName,
-            c.CurrentStatus,
-            c.CurrentOwner,
-            co.emp_name as CurrentOwnerName,
-            cl.BuyerSupplierName,
-            cl.CallType,
-            cl.PO_subtype,
-            cl.CallMode,
-            cl.Priority,
-            cl.Status,
-            cl.FollowUpDate,
-            cl.ExpiryDate,
-            cl.RemarksBuyerSupplier,
-            cl.RemarksInternal
-          FROM cases c
-          JOIN clients cli ON c.ClientID = cli.ClientID
-          LEFT JOIN master.emp co ON c.CurrentOwner = co.emp_id
-          LEFT JOIN calllogs cl ON c.CaseID = cl.CaseID
-          WHERE c.CaseID = ?
-          ORDER BY cl.created_at DESC
-          LIMIT 1`,
-          [request.CaseID]
-        );
-        if (caseRows.length > 0) {
-          formattedResponse.caseDetails = caseRows[0];
-        }
-      } catch (dbError) {
-        errorLog(endpoint, `Could not fetch case details for archive request ${requestId}: ${dbError.message}`);
-      }
-    }
-
-    // Get intended user details if available
-    let intendedUserId = null;
-    if (requestData.intendedUser?.emp_id) {
-      intendedUserId = requestData.intendedUser.emp_id;
-    } else if (typeof requestData.intendedUser === 'string') {
-      intendedUserId = requestData.intendedUser;
-    }
-
-    if (intendedUserId) {
-      try {
-        const [userRows] = await pool.query(
-          `SELECT emp_id, emp_name, emp_email FROM master.emp WHERE emp_id = ?`,
-          [intendedUserId]
-        );
-        if (userRows.length > 0) {
-          formattedResponse.intendedUserDetails = userRows[0];
-        }
-      } catch (dbError) {
-        errorLog(endpoint, `Could not fetch user details for request ${requestId}: ${dbError.message}`);
-      }
-    }
-
-    // Success Log
+    // Success response
     infoLog(endpoint, `Successfully retrieved backdated request details for RequestID: ${requestId}, Type: ${request.RequestType}, Status: ${request.Status}`);
 
     res.status(200).json({

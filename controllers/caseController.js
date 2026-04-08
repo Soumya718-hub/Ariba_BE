@@ -841,70 +841,181 @@ const transferCase = async (req, res) => {
 };
 //bulk transfer (superadmin)
 // ==================== BULK TRANSFER CASES (SUPER ADMIN - WITH DUPLICATE CHECK) ====================
+// Helper function to validate bulk transfer input
+const validateBulkTransferInput = (caseIds, transferToEmpId, endpoint) => {
+  if (!caseIds || !Array.isArray(caseIds) || caseIds.length === 0) {
+    errorLog(endpoint, "Case IDs array missing or empty for bulk transfer");
+    return { valid: false, status: 400, message: "Case IDs array is required and cannot be empty" };
+  }
+
+  if (!transferToEmpId) {
+    errorLog(endpoint, "Transfer To Employee ID missing for bulk transfer");
+    return { valid: false, status: 400, message: "Transfer To Employee ID is required" };
+  }
+
+  return { valid: true };
+};
+
+// Helper function to validate transfer target employee for bulk transfer controller
+const validateTransferEmployee = async (transferToEmpId, endpoint) => {
+  const [empRows] = await pool.query(
+    `SELECT emp_id, emp_name, status FROM master.emp WHERE emp_id = ? AND status = 1`,
+    [transferToEmpId]
+  );
+
+  if (empRows.length === 0) {
+    errorLog(endpoint, `Invalid or inactive employee ID for bulk transfer: ${transferToEmpId}`);
+    return { valid: false, status: 400, message: "Invalid or inactive employee ID" };
+  }
+
+  return { valid: true, empName: empRows[0].emp_name };
+};
+
+// Helper function to validate same client for all cases for bulk transfer controller
+const validateSameClient = async (caseIds, endpoint) => {
+  const [clientCheck] = await pool.query(
+    `SELECT 
+      COUNT(DISTINCT ClientID) as clientCount,
+      GROUP_CONCAT(DISTINCT ClientID) as clientIds
+     FROM cases 
+     WHERE CaseID IN (?)`,
+    [caseIds]
+  );
+
+  if (clientCheck[0].clientCount > 1) {
+    errorLog(endpoint, `Bulk transfer failed: Cases belong to different clients - ${clientCheck[0].clientIds}`);
+    return { 
+      valid: false, 
+      status: 400, 
+      message: "All cases must belong to the same client for bulk transfer",
+      data: {
+        clientCount: clientCheck[0].clientCount,
+        clientIds: clientCheck[0].clientIds
+      }
+    };
+  }
+
+  return { valid: true };
+};
+
+// Helper function to process single case transfer for bulk transfer controller
+const processSingleCaseTransfer = async (connection, caseId, transferToEmpId, loggedInUser, transferToEmpName, endpoint) => {
+  // Get current case details
+  const [currentCaseRows] = await connection.query(
+    `SELECT c.CurrentOwner, c.ClientID, cl.* 
+     FROM cases c
+     JOIN calllogs cl ON c.CaseID = cl.CaseID
+     WHERE c.CaseID = ? 
+     ORDER BY cl.created_at DESC 
+     LIMIT 1`,
+    [caseId]
+  );
+
+  if (currentCaseRows.length === 0) {
+    errorLog(endpoint, `Case ${caseId} not found during bulk transfer`);
+    return { success: false, caseId, reason: "Case not found" };
+  }
+
+  const currentCase = currentCaseRows[0];
+
+  // Skip if already owned by target user
+  if (currentCase.CurrentOwner === transferToEmpId) {
+    return { 
+      success: false, 
+      skipped: true,
+      caseId, 
+      currentOwner: transferToEmpId, 
+      reason: `Case already owned by ${transferToEmpName}` 
+    };
+  }
+
+  // Insert new record into calllogs
+  const [result] = await connection.query(
+    `INSERT INTO calllogs (
+      CaseID, ForwardedToUserID, TransferType, ModifiedBy, BuyerSupplierName,
+      CallType, PO_subtype, CallMode, Priority, Status, FollowUpDate,
+      ExpiryDate, RemarksBuyerSupplier, RemarksInternal
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      caseId, transferToEmpId, 'TRANSFER', loggedInUser,
+      currentCase.BuyerSupplierName, currentCase.CallType, currentCase.PO_subtype,
+      currentCase.CallMode, currentCase.Priority, currentCase.Status,
+      currentCase.FollowUpDate, currentCase.ExpiryDate,
+      currentCase.RemarksBuyerSupplier, currentCase.RemarksInternal
+    ]
+  );
+
+  // Update cases table with new owner
+  await connection.query(
+    `UPDATE cases 
+     SET CurrentOwner = ?,
+         LastUpdatedBy = ?,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE CaseID = ?`,
+    [transferToEmpId, loggedInUser, caseId]
+  );
+
+  return {
+    success: true,
+    caseId,
+    logId: result.insertId,
+    previousOwner: currentCase.CurrentOwner || 'unassigned',
+    transferredTo: transferToEmpId,
+    transferredToName: transferToEmpName,
+    transferType: 'TRANSFER'
+  };
+};
+
+// Helper function to build response message for bulk transfer controller
+const buildBulkTransferMessage = (successfulCount, skippedCount) => {
+  if (successfulCount > 0 && skippedCount > 0) {
+    return `${successfulCount} cases transferred, ${skippedCount} cases skipped (already owned)`;
+  }
+  if (successfulCount > 0) {
+    return `All ${successfulCount} cases transferred successfully`;
+  }
+  if (skippedCount > 0) {
+    return `No cases transferred. ${skippedCount} cases are already owned`;
+  }
+  return "No cases were transferred";
+};
+
+// Main bulkTransferCases function 
 const bulkTransferCases = async (req, res) => {
   const endpoint = req.originalUrl;
 
   try {
     const { caseIds, transferToEmpId } = req.body;
 
-    // Validation
-    if (!caseIds || !Array.isArray(caseIds) || caseIds.length === 0) {
-      errorLog(endpoint, "Case IDs array missing or empty for bulk transfer");
-      
-      return res.status(400).json({
+    // Validate input
+    const inputValidation = validateBulkTransferInput(caseIds, transferToEmpId, endpoint);
+    if (!inputValidation.valid) {
+      return res.status(inputValidation.status).json({
         success: false,
-        message: "Case IDs array is required and cannot be empty"
-      });
-    }
-
-    if (!transferToEmpId) {
-      errorLog(endpoint, "Transfer To Employee ID missing for bulk transfer");
-      
-      return res.status(400).json({
-        success: false,
-        message: "Transfer To Employee ID is required"
+        message: inputValidation.message
       });
     }
 
     const loggedInUser = req.user.emp_id;
 
-    // Check if transferTo employee exists and is active
-    const [empRows] = await pool.query(
-      `SELECT emp_id, emp_name, status FROM master.emp WHERE emp_id = ? AND status = 1`,
-      [transferToEmpId]
-    );
-
-    if (empRows.length === 0) {
-      errorLog(endpoint, `Invalid or inactive employee ID for bulk transfer: ${transferToEmpId}`);
-      
-      return res.status(400).json({
+    // Validate employee
+    const empValidation = await validateTransferEmployee(transferToEmpId, endpoint);
+    if (!empValidation.valid) {
+      return res.status(empValidation.status).json({
         success: false,
-        message: "Invalid or inactive employee ID"
+        message: empValidation.message
       });
     }
 
-    const transferToEmpName = empRows[0].emp_name;
+    const transferToEmpName = empValidation.empName;
 
-    // First, check if all cases belong to the same client
-    const [clientCheck] = await pool.query(
-      `SELECT 
-        COUNT(DISTINCT ClientID) as clientCount,
-        GROUP_CONCAT(DISTINCT ClientID) as clientIds
-       FROM cases 
-       WHERE CaseID IN (?)`,
-      [caseIds]
-    );
-
-    if (clientCheck[0].clientCount > 1) {
-      errorLog(endpoint, `Bulk transfer failed: Cases belong to different clients - ${clientCheck[0].clientIds}`);
-      
-      return res.status(400).json({
+    // Validate same client
+    const clientValidation = await validateSameClient(caseIds, endpoint);
+    if (!clientValidation.valid) {
+      return res.status(clientValidation.status).json({
         success: false,
-        message: "All cases must belong to the same client for bulk transfer",
-        data: {
-          clientCount: clientCheck[0].clientCount,
-          clientIds: clientCheck[0].clientIds
-        }
+        message: clientValidation.message,
+        data: clientValidation.data
       });
     }
 
@@ -921,108 +1032,25 @@ const bulkTransferCases = async (req, res) => {
 
       // Process each case
       for (const caseId of caseIds) {
-        try {
-          // Get current case details to check current owner
-          const [currentCaseRows] = await connection.query(
-            `SELECT c.CurrentOwner, c.ClientID, cl.* 
-             FROM cases c
-             JOIN calllogs cl ON c.CaseID = cl.CaseID
-             WHERE c.CaseID = ? 
-             ORDER BY cl.created_at DESC 
-             LIMIT 1`,
-            [caseId]
-          );
-
-          if (currentCaseRows.length === 0) {
-            results.failed.push({
-              caseId,
-              reason: "Case not found"
-            });
-            errorLog(endpoint, `Case ${caseId} not found during bulk transfer`);
-            continue;
-          }
-
-          const currentCase = currentCaseRows[0];
-
-          // Check if case is already owned by the target user
-          if (currentCase.CurrentOwner === transferToEmpId) {
-            results.skipped.push({
-              caseId,
-              currentOwner: transferToEmpId,
-              reason: `Case already owned by ${transferToEmpName}`
-            });
-            continue;
-          }
-
-          // Insert new record into calllogs with transfer information and TransferType
-          const [result] = await connection.query(
-            `INSERT INTO calllogs (
-              CaseID, ForwardedToUserID, TransferType, ModifiedBy, BuyerSupplierName,
-              CallType, PO_subtype, CallMode, Priority, Status, FollowUpDate,
-              ExpiryDate, RemarksBuyerSupplier, RemarksInternal
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              caseId,
-              transferToEmpId, // New owner
-              'TRANSFER',      //  Added TransferType
-              loggedInUser,    // Super Admin as modifier
-              currentCase.BuyerSupplierName,
-              currentCase.CallType,
-              currentCase.PO_subtype,
-              currentCase.CallMode,
-              currentCase.Priority,
-              currentCase.Status,
-              currentCase.FollowUpDate,
-              currentCase.ExpiryDate,
-              currentCase.RemarksBuyerSupplier,
-              currentCase.RemarksInternal
-            ]
-          );
-
-          // Update cases table with new owner
-          await connection.query(
-            `UPDATE cases 
-             SET CurrentOwner = ?,
-                 LastUpdatedBy = ?,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE CaseID = ?`,
-            [transferToEmpId, loggedInUser, caseId]
-          );
-
-          results.successful.push({
-            caseId,
-            logId: result.insertId,
-            previousOwner: currentCase.CurrentOwner || 'unassigned',
-            transferredTo: transferToEmpId,
-            transferredToName: transferToEmpName,
-            transferType: 'TRANSFER' //  Added to response
-          });
-
-        } catch (error) {
-          results.failed.push({
-            caseId,
-            reason: error.message
-          });
-          errorLog(endpoint, `Failed to transfer case ${caseId}: ${error.message}`);
+        const result = await processSingleCaseTransfer(
+          connection, caseId, transferToEmpId, loggedInUser, transferToEmpName, endpoint
+        );
+        
+        if (result.success) {
+          results.successful.push(result);
+        } else if (result.skipped) {
+          results.skipped.push(result);
+        } else {
+          results.failed.push(result);
         }
       }
 
       await connection.commit();
       connection.release();
 
-      // Build appropriate message
-      let message = "";
-      if (results.successful.length > 0 && results.skipped.length > 0) {
-        message = `${results.successful.length} cases transferred, ${results.skipped.length} cases skipped (already owned)`;
-      } else if (results.successful.length > 0) {
-        message = `All ${results.successful.length} cases transferred successfully`;
-      } else if (results.skipped.length > 0) {
-        message = `No cases transferred. ${results.skipped.length} cases are already owned`;
-      } else {
-        message = "No cases were transferred";
-      }
+      // Build response
+      const message = buildBulkTransferMessage(results.successful.length, results.skipped.length);
 
-      // Success Log
       infoLog(endpoint, `Bulk transfer completed - Total: ${caseIds.length}, Successful: ${results.successful.length}, Skipped: ${results.skipped.length}, Failed: ${results.failed.length}`);
 
       res.status(200).json({

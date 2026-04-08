@@ -4,6 +4,199 @@ const { infoLog, errorLog } = require("../config/loggerConfig/logger");
 // ==================== USER DASHBOARD APIS ====================
 
 // 1. Get dashboard card counts for logged-in user
+// Helper function to build date condition for getUserDashboardCounts 
+const buildDateCondition = (startDate, endDate) => {
+  if (startDate && endDate) {
+    return {
+      condition: ` AND DATE(cl.created_at) BETWEEN ? AND ?`,
+      params: [startDate, endDate]
+    };
+  }
+  return { condition: "", params: [] };
+};
+
+// Helper function to build main dashboard query for getUserDashboardCounts 
+const buildDashboardQuery = (dateCondition) => {
+  return `
+    WITH UserCases AS (
+      SELECT DISTINCT cl.CaseID
+      FROM calllogs cl
+      WHERE (cl.ModifiedBy = ? OR cl.ForwardedToUserID = ?)
+        AND cl.IsArchived = 0
+        ${dateCondition}
+    ),
+    LastTransferCheck AS (
+      SELECT 
+        CaseID,
+        ModifiedBy as last_transfer_by,
+        ROW_NUMBER() OVER (PARTITION BY CaseID ORDER BY created_at DESC) as rn
+      FROM calllogs
+      WHERE TransferType = 'TRANSFER'
+    ),
+    CasesToExclude AS (
+      SELECT CaseID
+      FROM LastTransferCheck
+      WHERE rn = 1 AND last_transfer_by = ?
+    ),
+    EligibleCases AS (
+      SELECT 
+        cl.CaseID,
+        cl.Status,
+        cl.ForwardedToUserID,
+        cl.ForwardedSeen,
+        ROW_NUMBER() OVER (PARTITION BY cl.CaseID ORDER BY cl.created_at DESC) as rn
+      FROM calllogs cl
+      WHERE cl.CaseID IN (SELECT CaseID FROM UserCases)
+        AND cl.CaseID NOT IN (SELECT CaseID FROM CasesToExclude)
+        AND cl.IsArchived = 0
+        ${dateCondition}
+    )
+    SELECT 
+      COUNT(*) as total_calls,
+      SUM(CASE WHEN Status = 'Open' THEN 1 ELSE 0 END) as open_calls,
+      SUM(CASE WHEN Status = 'Resolved' THEN 1 ELSE 0 END) as resolved_calls,
+      SUM(CASE WHEN Status = 'Pending_Updates' THEN 1 ELSE 0 END) as pending_updates_calls,
+      SUM(CASE WHEN Status = 'Follow_up' THEN 1 ELSE 0 END) as follow_up_calls,
+      SUM(CASE WHEN Status = 'Closed' THEN 1 ELSE 0 END) as closed_calls,
+      SUM(CASE WHEN ForwardedToUserID = ? THEN 1 ELSE 0 END) as forwarded_to_me,
+      SUM(CASE WHEN ForwardedToUserID = ? AND ForwardedSeen = FALSE THEN 1 ELSE 0 END) as unseen_forwarded
+    FROM EligibleCases
+    WHERE rn = 1
+  `;
+};
+
+// Helper function to build unseen forwarded cases query for getUserDashboardCounts 
+const buildUnseenQuery = (dateCondition) => {
+  return `
+    WITH UserCases AS (
+      SELECT DISTINCT cl.CaseID
+      FROM calllogs cl
+      WHERE (cl.ModifiedBy = ? OR cl.ForwardedToUserID = ?)
+        AND cl.IsArchived = 0
+        ${dateCondition}
+    ),
+    LastTransferCheck AS (
+      SELECT 
+        CaseID,
+        ModifiedBy as last_transfer_by,
+        ROW_NUMBER() OVER (PARTITION BY CaseID ORDER BY created_at DESC) as rn
+      FROM calllogs
+      WHERE TransferType = 'TRANSFER'
+    ),
+    CasesToExclude AS (
+      SELECT CaseID
+      FROM LastTransferCheck
+      WHERE rn = 1 AND last_transfer_by = ?
+    ),
+    EligibleCases AS (
+      SELECT 
+        cl.CaseID,
+        cl.ForwardedToUserID,
+        cl.ForwardedSeen,
+        cl.ModifiedBy,
+        cl.BuyerSupplierName as name,
+        cl.CallType,
+        cl.Priority,
+        cl.Status,
+        cl.created_at,
+        f.emp_name as forwarded_emp_name,
+        m.emp_name as modified_emp_name,
+        ROW_NUMBER() OVER (PARTITION BY cl.CaseID ORDER BY cl.created_at DESC) as rn
+      FROM calllogs cl
+      LEFT JOIN master.emp f ON cl.ForwardedToUserID = f.emp_id
+      LEFT JOIN master.emp m ON cl.ModifiedBy = m.emp_id
+      WHERE cl.CaseID IN (SELECT CaseID FROM UserCases)
+        AND cl.CaseID NOT IN (SELECT CaseID FROM CasesToExclude)
+        AND cl.IsArchived = 0
+        AND cl.ForwardedToUserID = ?
+        AND cl.ForwardedSeen = FALSE
+        ${dateCondition}
+    )
+    SELECT 
+      CaseID,
+      ForwardedToUserID,
+      CONCAT(forwarded_emp_name, ' (', ForwardedToUserID, ')') as forwarded_to_name,
+      ModifiedBy,
+      CONCAT(modified_emp_name, ' (', ModifiedBy, ')') as forwarded_by_name,
+      name,
+      CallType,
+      Priority,
+      Status,
+      DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as forwarded_date,
+      TIMESTAMPDIFF(MINUTE, created_at, NOW()) as minutes_ago
+    FROM EligibleCases
+    WHERE rn = 1
+    ORDER BY forwarded_date DESC
+    LIMIT 5
+  `;
+};
+
+// Helper function to build query parameters for getUserDashboardCounts 
+const buildQueryParams = (userId, dateConditionParams, hasDateFilter) => {
+  const params = [];
+  params.push(userId, userId); // UserCases
+  if (hasDateFilter) params.push(...dateConditionParams);
+  params.push(userId); // CasesToExclude
+  if (hasDateFilter) params.push(...dateConditionParams);
+  params.push(userId, userId); // Forwarded counts
+  return params;
+};
+
+// Helper function to build unseen query parameters for getUserDashboardCounts 
+const buildUnseenParams = (userId, dateConditionParams, hasDateFilter) => {
+  const unseenParams = [];
+  
+  // Combine first two pushes
+  if (hasDateFilter) {
+    unseenParams.push(userId, userId, ...dateConditionParams, userId, userId, ...dateConditionParams);
+  } else {
+    unseenParams.push(userId, userId, userId, userId);
+  }
+  
+  return unseenParams;
+};
+
+// Helper function to format dashboard response for getUserDashboardCounts 
+const formatDashboardResponse = (counts, unseenForwarded, startDate, endDate) => {
+  const unseenCount = Number.parseInt(counts.unseen_forwarded) || 0;
+  let notificationMessage;
+  if (unseenCount === 0) {
+    notificationMessage = "No new forwarded cases";
+  } else {
+    const pluralSuffix = unseenCount === 1 ? '' : 's';
+    notificationMessage = `You have ${unseenCount} unread forwarded case${pluralSuffix}`;
+  }
+
+  return {
+    success: true,
+    message: "Dashboard counts retrieved successfully",
+    data: {
+      counts: {
+        total_calls: Number.parseInt(counts.total_calls) || 0,
+        open_calls: Number.parseInt(counts.open_calls) || 0,
+        resolved_calls: Number.parseInt(counts.resolved_calls) || 0,
+        pending_updates_calls: Number.parseInt(counts.pending_updates_calls) || 0,
+        follow_up_calls: Number.parseInt(counts.follow_up_calls) || 0,
+        closed_calls: Number.parseInt(counts.closed_calls) || 0,
+        forwarded: Number.parseInt(counts.forwarded_to_me) || 0
+      },
+
+      notification: {
+        has_unseen: unseenCount > 0,
+        unseen_count: unseenCount,
+        total_forwarded: Number.parseInt(counts.forwarded_to_me) || 0,
+        recent_unseen: unseenForwarded,
+        message: notificationMessage
+      },
+      filters: {
+        startDate: startDate || null,
+        endDate: endDate || null
+      }
+    }
+  };
+};
+
+// Main  getUserDashboardCounts Function 
 const getUserDashboardCounts = async (req, res) => {
   const endpoint = req.originalUrl;
 
@@ -11,179 +204,29 @@ const getUserDashboardCounts = async (req, res) => {
     const userId = req.user.emp_id;
     const { startDate, endDate } = req.query;
 
-    let dateCondition = "";
-    let dateParams = [];
-    
-    if (startDate && endDate) {
-      dateCondition = ` AND DATE(cl.created_at) BETWEEN ? AND ?`;
-      dateParams = [startDate, endDate];
-    }
+    // Build date condition
+    const dateConditionObj = buildDateCondition(startDate, endDate);
+    const hasDateFilter = startDate && endDate;
 
-    // Build the query dynamically to match getLoggedCalls logic
-    let query = `
-      WITH UserCases AS (
-        SELECT DISTINCT cl.CaseID
-        FROM calllogs cl
-        WHERE (cl.ModifiedBy = ? OR cl.ForwardedToUserID = ?)
-          AND cl.IsArchived = 0
-          ${dateCondition}
-      ),
-      LastTransferCheck AS (
-        SELECT 
-          CaseID,
-          ModifiedBy as last_transfer_by,
-          ROW_NUMBER() OVER (PARTITION BY CaseID ORDER BY created_at DESC) as rn
-        FROM calllogs
-        WHERE TransferType = 'TRANSFER'
-      ),
-      CasesToExclude AS (
-        SELECT CaseID
-        FROM LastTransferCheck
-        WHERE rn = 1 AND last_transfer_by = ?
-      ),
-      EligibleCases AS (
-        SELECT 
-          cl.CaseID,
-          cl.Status,
-          cl.ForwardedToUserID,
-          cl.ForwardedSeen,
-          ROW_NUMBER() OVER (PARTITION BY cl.CaseID ORDER BY cl.created_at DESC) as rn
-        FROM calllogs cl
-        WHERE cl.CaseID IN (SELECT CaseID FROM UserCases)
-          AND cl.CaseID NOT IN (SELECT CaseID FROM CasesToExclude)
-          AND cl.IsArchived = 0
-          ${dateCondition}
-      )
-      SELECT 
-        COUNT(*) as total_calls,
-        SUM(CASE WHEN Status = 'Open' THEN 1 ELSE 0 END) as open_calls,
-        SUM(CASE WHEN Status = 'Resolved' THEN 1 ELSE 0 END) as resolved_calls,
-        SUM(CASE WHEN Status = 'Pending_Updates' THEN 1 ELSE 0 END) as pending_updates_calls,
-        SUM(CASE WHEN Status = 'Follow_up' THEN 1 ELSE 0 END) as follow_up_calls,
-        SUM(CASE WHEN Status = 'Closed' THEN 1 ELSE 0 END) as closed_calls,
-        SUM(CASE WHEN ForwardedToUserID = ? THEN 1 ELSE 0 END) as forwarded_to_me,
-        SUM(CASE WHEN ForwardedToUserID = ? AND ForwardedSeen = FALSE THEN 1 ELSE 0 END) as unseen_forwarded
-      FROM EligibleCases
-      WHERE rn = 1
-    `;
-
-    // Build params in correct order
-    const params = [];
-    params.push(userId, userId); // UserCases
-    if (startDate && endDate) params.push(startDate, endDate);
-    params.push(userId); // CasesToExclude
-    if (startDate && endDate) params.push(startDate, endDate);
-    params.push(userId, userId); // Forwarded counts
-
-    const [rows] = await pool.query(query, params);
+    // Execute main counts query
+    const mainQuery = buildDashboardQuery(dateConditionObj.condition);
+    const mainParams = buildQueryParams(userId, dateConditionObj.params, hasDateFilter);
+    const [rows] = await pool.query(mainQuery, mainParams);
     const counts = rows[0];
 
-    // Get recent unseen forwarded cases
-    let unseenQuery = `
-      WITH UserCases AS (
-        SELECT DISTINCT cl.CaseID
-        FROM calllogs cl
-        WHERE (cl.ModifiedBy = ? OR cl.ForwardedToUserID = ?)
-          AND cl.IsArchived = 0
-          ${dateCondition}
-      ),
-      LastTransferCheck AS (
-        SELECT 
-          CaseID,
-          ModifiedBy as last_transfer_by,
-          ROW_NUMBER() OVER (PARTITION BY CaseID ORDER BY created_at DESC) as rn
-        FROM calllogs
-        WHERE TransferType = 'TRANSFER'
-      ),
-      CasesToExclude AS (
-        SELECT CaseID
-        FROM LastTransferCheck
-        WHERE rn = 1 AND last_transfer_by = ?
-      ),
-      EligibleCases AS (
-        SELECT 
-          cl.CaseID,
-          cl.ForwardedToUserID,
-          cl.ForwardedSeen,
-          cl.ModifiedBy,
-          cl.BuyerSupplierName as name,
-          cl.CallType,
-          cl.Priority,
-          cl.Status,
-          cl.created_at,
-          f.emp_name as forwarded_emp_name,
-          m.emp_name as modified_emp_name,
-          ROW_NUMBER() OVER (PARTITION BY cl.CaseID ORDER BY cl.created_at DESC) as rn
-        FROM calllogs cl
-        LEFT JOIN master.emp f ON cl.ForwardedToUserID = f.emp_id
-        LEFT JOIN master.emp m ON cl.ModifiedBy = m.emp_id
-        WHERE cl.CaseID IN (SELECT CaseID FROM UserCases)
-          AND cl.CaseID NOT IN (SELECT CaseID FROM CasesToExclude)
-          AND cl.IsArchived = 0
-          AND cl.ForwardedToUserID = ?
-          AND cl.ForwardedSeen = FALSE
-          ${dateCondition}
-      )
-      SELECT 
-        CaseID,
-        ForwardedToUserID,
-        CONCAT(forwarded_emp_name, ' (', ForwardedToUserID, ')') as forwarded_to_name,
-        ModifiedBy,
-        CONCAT(modified_emp_name, ' (', ModifiedBy, ')') as forwarded_by_name,
-        name,
-        CallType,
-        Priority,
-        Status,
-        DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') as forwarded_date,
-        TIMESTAMPDIFF(MINUTE, created_at, NOW()) as minutes_ago
-      FROM EligibleCases
-      WHERE rn = 1
-      ORDER BY forwarded_date DESC
-      LIMIT 5
-    `;
-
-    const unseenParams = [];
-    unseenParams.push(userId, userId); // UserCases
-    if (startDate && endDate) unseenParams.push(startDate, endDate);
-    unseenParams.push(userId); // CasesToExclude
-    unseenParams.push(userId); // ForwardedToUserID condition
-    if (startDate && endDate) unseenParams.push(startDate, endDate);
-
+    // Execute unseen forwarded cases query
+    const unseenQuery = buildUnseenQuery(dateConditionObj.condition);
+    const unseenParams = buildUnseenParams(userId, dateConditionObj.params, hasDateFilter);
     const [unseenForwarded] = await pool.query(unseenQuery, unseenParams);
 
+    // Logging (unchanged)
     let dateRangeLog = '';
     if (startDate && endDate) dateRangeLog = ` for date range: ${startDate} to ${endDate}`;
     
     infoLog(endpoint, `Dashboard counts retrieved${dateRangeLog} - Total: ${counts.total_calls || 0}, Open: ${counts.open_calls || 0}, Follow_up: ${counts.follow_up_calls || 0}, Forwarded: ${counts.forwarded_to_me || 0}, Unseen: ${counts.unseen_forwarded || 0}`);
 
-    res.status(200).json({
-      success: true,
-      message: "Dashboard counts retrieved successfully",
-      data: {
-        counts: {
-          total_calls: parseInt(counts.total_calls) || 0,
-          open_calls: parseInt(counts.open_calls) || 0,
-          resolved_calls: parseInt(counts.resolved_calls) || 0,
-          pending_updates_calls: parseInt(counts.pending_updates_calls) || 0,
-          follow_up_calls: parseInt(counts.follow_up_calls) || 0,
-          closed_calls: parseInt(counts.closed_calls) || 0,
-          forwarded: parseInt(counts.forwarded_to_me) || 0
-        },
-        notification: {
-          has_unseen: parseInt(counts.unseen_forwarded) > 0,
-          unseen_count: parseInt(counts.unseen_forwarded) || 0,
-          total_forwarded: parseInt(counts.forwarded_to_me) || 0,
-          recent_unseen: unseenForwarded,
-          message: parseInt(counts.unseen_forwarded) > 0 
-            ? `You have ${counts.unseen_forwarded} unread forwarded case${counts.unseen_forwarded > 1 ? 's' : ''}` 
-            : "No new forwarded cases"
-        },
-        filters: {
-          startDate: startDate || null,
-          endDate: endDate || null
-        }
-      }
-    });
+    // Send response (FORMAT UNCHANGED)
+    res.status(200).json(formatDashboardResponse(counts, unseenForwarded, startDate, endDate));
 
   } catch (error) {
     errorLog(endpoint, `Get user dashboard counts failed: ${error.message}`);
@@ -253,12 +296,10 @@ const getUserFilteredCases = async (req, res) => {
     }
  
     let dateCondition = "";
-    let dateParams = [];
-    
-    if (startDate && endDate) {
-      dateCondition = ` AND DATE(cl.created_at) BETWEEN ? AND ?`;
-      dateParams = [startDate, endDate];
-    }
+
+if (startDate && endDate) {
+  dateCondition = ` AND DATE(cl.created_at) BETWEEN ? AND ?`;
+}
 
     let finalWhereCondition = "";
     let hasForwardedParam = false;
@@ -428,14 +469,14 @@ const getWeeklySummary = async (req, res) => {
     const dataMap = {};
     rows.forEach(row => {
       dataMap[row.date] = {
-        total: parseInt(row.total_calls),
-        open: parseInt(row.open_calls),
-        pending_updates: parseInt(row.pending_updates_calls),
-        followup: parseInt(row.follow_up_calls),
-        resolved: parseInt(row.resolved_calls),
-        closed: parseInt(row.closed_calls),
-        forwarded: parseInt(row.forwarded_calls),
-        archived: parseInt(row.archived_calls),
+        total: Number.parseInt(row.total_calls),
+        open: Number.parseInt(row.open_calls),
+        pending_updates: Number.parseInt(row.pending_updates_calls),
+        followup: Number.parseInt(row.follow_up_calls),
+        resolved: Number.parseInt(row.resolved_calls),
+        closed: Number.parseInt(row.closed_calls),
+        forwarded: Number.parseInt(row.forwarded_calls),
+        archived: Number.parseInt(row.archived_calls),
         day_name: row.day_name
       };
     });

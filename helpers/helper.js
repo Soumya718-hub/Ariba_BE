@@ -32,13 +32,13 @@ const generateCaseId = async (clientShortName) => {
 
   // Get max sequence from cases table
   if (existingCases.length > 0) {
-    const lastSeq = parseInt(existingCases[0].CaseID.split("-")[3]);
+    const lastSeq = Number.parseInt(existingCases[0].CaseID.split("-")[3]);
     maxSequence = Math.max(maxSequence, lastSeq);
   }
 
   // Get max sequence from pending backdated requests
   if (pendingRequests.length > 0) {
-    const lastSeq = parseInt(pendingRequests[0].CaseID.split("-")[3]);
+    const lastSeq = Number.parseInt(pendingRequests[0].CaseID.split("-")[3]);
     maxSequence = Math.max(maxSequence, lastSeq);
   }
 
@@ -78,13 +78,13 @@ const generateBackdatedCaseId = async (clientShortName) => {
 
   // Get max sequence from cases table
   if (existingCases.length > 0) {
-    const lastSeq = parseInt(existingCases[0].CaseID.split("-")[3]);
+    const lastSeq = Number.parseInt(existingCases[0].CaseID.split("-")[3]);
     maxSequence = Math.max(maxSequence, lastSeq);
   }
 
   // Get max sequence from pending backdated requests
   if (pendingRequests.length > 0) {
-    const lastSeq = parseInt(pendingRequests[0].CaseID.split("-")[3]);
+    const lastSeq = Number.parseInt(pendingRequests[0].CaseID.split("-")[3]);
     maxSequence = Math.max(maxSequence, lastSeq);
   }
 
@@ -104,39 +104,34 @@ const calculateExpiryDate = (followUpDate) => {
 };
 
 const checkCasePermission = async (caseId, userId) => {
-  try {
-    // Get the current owner from cases table
-    const [rows] = await pool.query(
-      `SELECT c.CurrentOwner, c.CreatedBy 
-       FROM cases c
-       WHERE c.CaseID = ?`,
-      [caseId]
-    );
+  // Get the current owner from cases table
+  const [rows] = await pool.query(
+    `SELECT c.CurrentOwner, c.CreatedBy 
+     FROM cases c
+     WHERE c.CaseID = ?`,
+    [caseId]
+  );
 
-    if (rows.length === 0) {
-      return { hasPermission: false, message: "Case not found" };
-    }
+  if (rows.length === 0) {
+    return { hasPermission: false, message: "Case not found" };
+  }
 
-    const caseData = rows[0];
-    
-    // Only the current owner can transfer the case
-    if (caseData.CurrentOwner === userId) {
-      return { 
-        hasPermission: true, 
-        currentOwner: caseData.CurrentOwner,
-        role: 'owner'
-      };
-    } else {
-      return { 
-        hasPermission: false, 
-        message: "Only the current owner can edit this case." 
-      };
-    }
-  } catch (error) {
-    throw error;
+  const caseData = rows[0];
+  
+  // Only the current owner can transfer the case
+  if (caseData.CurrentOwner === userId) {
+    return { 
+      hasPermission: true, 
+      currentOwner: caseData.CurrentOwner,
+      role: 'owner'
+    };
+  } else {
+    return { 
+      hasPermission: false, 
+      message: "Only the current owner can edit this case." 
+    };
   }
 };
-
 // Helper function to validate shortform
 const validateShortForm = (shortForm) => {
   // Check if shortform is exactly 3 characters and contains only alphabets
@@ -154,6 +149,18 @@ const checkCustomerExists = async (customerName) => {
   return rows.length > 0;
 };
 
+const getHighlightStatus = (expiryDate) => {
+  if (!expiryDate) return 'normal';
+  
+  const today = new Date();
+  const expiry = new Date(expiryDate);
+  const diffDays = Math.ceil((expiry - today) / (1000 * 60 * 60 * 24));
+  
+  if (diffDays <= 2 && diffDays >= 0) return 'warning';
+  if (diffDays < 0) return 'overdue';
+  return 'normal';
+};
+
 
 module.exports ={
     generateCaseId ,
@@ -161,7 +168,8 @@ module.exports ={
     checkCasePermission,
     validateShortForm,
     generateBackdatedCaseId ,
-    checkCustomerExists 
+    checkCustomerExists,
+    getHighlightStatus 
 
 
 

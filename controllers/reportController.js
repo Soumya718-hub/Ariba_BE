@@ -18,7 +18,7 @@ const getReportsData = async (req, res) => {
     } = req.body;
 
     // Calculate offset
-    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const offset = (Number.parseInt(page) - 1) * Number.parseInt(limit);
 
     // Arrays for query parameters
     const params = [];
@@ -128,7 +128,7 @@ const getReportsData = async (req, res) => {
 
     // Add pagination to main query
     query += ` ORDER BY created_date DESC LIMIT ? OFFSET ?`;
-    params.push(parseInt(limit), offset);
+    params.push(Number.parseInt(limit), offset);
 
     const [rows] = await pool.query(query, params);
 
@@ -153,10 +153,10 @@ const getReportsData = async (req, res) => {
         message: "No reports data found for the selected filters",
         total: 0,
         pagination: {
-          currentPage: parseInt(page),
+          currentPage: Number.parseInt(page),
           totalPages: 0,
           totalRecords: 0,
-          recordsPerPage: parseInt(limit),
+          recordsPerPage: Number.parseInt(limit),
           hasNextPage: false,
           hasPreviousPage: false
         },
@@ -165,9 +165,9 @@ const getReportsData = async (req, res) => {
     }
 
     // Calculate pagination metadata
-    const totalPages = Math.ceil(totalRecords / parseInt(limit));
-    const hasNextPage = offset + parseInt(limit) < totalRecords;
-    const hasPreviousPage = parseInt(page) > 1;
+    const totalPages = Math.ceil(totalRecords / Number.parseInt(limit));
+    const hasNextPage = offset + Number.parseInt(limit) < totalRecords;
+    const hasPreviousPage = Number.parseInt(page) > 1;
 
     // Success Log
     infoLog(endpoint, `Reports data retrieved - Records: ${rows.length}, Total: ${totalRecords}, Page: ${page}/${totalPages} - ${filterSummary}`);
@@ -178,10 +178,10 @@ const getReportsData = async (req, res) => {
       total: totalRecords,
       count: rows.length,
       pagination: {
-        currentPage: parseInt(page),
+        currentPage: Number.parseInt(page),
         totalPages: totalPages,
         totalRecords: totalRecords,
-        recordsPerPage: parseInt(limit),
+        recordsPerPage: Number.parseInt(limit),
         hasNextPage: hasNextPage,
         hasPreviousPage: hasPreviousPage
       },
@@ -316,7 +316,6 @@ const getCaseHistoryForReport = async (req, res) => {
 };
 
 const exportReportsToCSV = async (req, res) => {
-  const endpoint = req.originalUrl;
 
   try {
     const {

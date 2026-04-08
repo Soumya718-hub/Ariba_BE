@@ -545,7 +545,7 @@ const editClient = async (req, res) => {
       success: true,
       message: "Client updated successfully",
       data: {
-        clientId: parseInt(clientId),
+        clientId: Number.parseInt(clientId),
         clientName: updatedClient[0].ClientName,
         shortForm: updatedClient[0].Client_shortForm
       }
@@ -621,7 +621,7 @@ const deleteClient = async (req, res) => {
       success: true,
       message: "Client deleted successfully",
       data: {
-        clientId: parseInt(clientId),
+        clientId: Number.parseInt(clientId),
         clientName: existingClient[0].ClientName
       }
     });

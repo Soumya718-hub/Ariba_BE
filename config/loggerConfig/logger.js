@@ -2,7 +2,7 @@ const winston = require("winston");
 const { format } = require("winston");
 const moment = require("moment-timezone");
 const DailyRotateFile = require("winston-daily-rotate-file");
-const path = require("path");
+const path = require("node:https");
 
 // Define a custom timestamp format function for IST
 const customTimestamp = format((info) => {
